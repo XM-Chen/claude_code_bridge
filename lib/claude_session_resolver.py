@@ -334,7 +334,12 @@ def resolve_claude_session(work_dir: Path) -> Optional[ClaudeSessionResolution]:
                 return resolved
 
     # 4) Registry via current pane id
-    pane_id = (os.environ.get("WEZTERM_PANE") or os.environ.get("TMUX_PANE") or "").strip()
+    pane_id = (
+        os.environ.get("WEZTERM_PANE")
+        or os.environ.get("TMUX_PANE")
+        or os.environ.get("ZELLIJ_PANE_ID")
+        or ""
+    ).strip()
     if pane_id:
         record = load_registry_by_claude_pane(pane_id)
         if isinstance(record, dict):

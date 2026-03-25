@@ -2,7 +2,7 @@
 """
 ccb (Claude Code Bridge) - Unified AI Launcher
 Supports Claude + Codex / Claude + Gemini / all three simultaneously
-Supports tmux and WezTerm
+Supports tmux, WezTerm and Zellij
 """
 
 import sys
@@ -26,7 +26,7 @@ from pathlib import Path
 
 script_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(script_dir / "lib"))
-from terminal import TmuxBackend, WeztermBackend, detect_terminal, is_wsl, get_shell_type, get_backend_for_session
+from terminal import TmuxBackend, WeztermBackend, ZellijBackend, detect_terminal, is_wsl, get_shell_type, get_backend_for_session
 from compat import setup_windows_encoding
 from ccb_config import get_backend_env
 from ccb_start_config import DEFAULT_PROVIDERS, ensure_default_start_config, load_start_config
@@ -259,6 +259,23 @@ def _build_export_path_cmd(bin_dir: Path) -> str:
     if current:
         return f"export PATH={shlex.quote(bin_s)}{os.pathsep}{shlex.quote(current)}; "
     return f"export PATH={shlex.quote(bin_s)}{os.pathsep}$PATH; "
+
+
+def _should_bootstrap_zellij_from_plain_terminal(current_terminal: str | None) -> bool:
+    if current_terminal:
+        return False
+    if os.name != "nt":
+        return False
+    if not (shutil.which("zellij") or shutil.which("zellij.exe")):
+        return False
+    if get_shell_type() != "powershell":
+        return False
+
+    forced = (os.environ.get("CCB_TERMINAL") or "").strip().lower()
+    if forced:
+        return forced == "zellij"
+
+    return bool(os.environ.get("WT_SESSION"))
 
 
 def _build_cd_cmd(work_dir: Path) -> str:
@@ -693,14 +710,86 @@ class AILauncher:
             base["PATH"] = bin_path + (os.pathsep + current if current else "")
         return base
 
+    def _pane_backend(self):
+        if self.terminal_type == "wezterm":
+            return WeztermBackend()
+        if self.terminal_type == "zellij":
+            return ZellijBackend()
+        return TmuxBackend()
+
     def _current_pane_id(self) -> str:
         if self.terminal_type == "wezterm":
             return (os.environ.get("WEZTERM_PANE") or "").strip()
+        if self.terminal_type == "zellij":
+            try:
+                backend = ZellijBackend()
+                return backend.get_current_pane_id()
+            except Exception:
+                return (os.environ.get("ZELLIJ_PANE_ID") or "").strip()
         try:
             backend = TmuxBackend()
             return backend.get_current_pane_id()
         except Exception:
             return (os.environ.get("TMUX_PANE") or "").strip()
+
+    def _zellij_session_name(self) -> str:
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", self.project_root.name).strip("-._").lower()
+        if not base:
+            base = "project"
+        suffix = (self.project_id or "")[:12] or "unknown"
+        return f"ccb-{base[:24]}-{suffix}"
+
+    def _current_zellij_session_name(self, pane_id: str | None = None) -> str:
+        if self.terminal_type != "zellij":
+            return ""
+        session_name = str(os.environ.get("ZELLIJ_SESSION_NAME") or "").strip()
+        if session_name:
+            return session_name
+        lookup_pane = str(pane_id or self.anchor_pane_id or "").strip()
+        if not lookup_pane:
+            return ""
+        try:
+            backend = ZellijBackend()
+            return backend.session_name_for_pane(lookup_pane)
+        except Exception:
+            return ""
+
+    def _terminal_session_metadata(self, pane_id: str | None = None) -> dict[str, str]:
+        if self.terminal_type != "zellij":
+            return {}
+        session_name = self._current_zellij_session_name(pane_id=pane_id)
+        if not session_name:
+            return {}
+        return {"zellij_session_name": session_name}
+
+    def _build_zellij_bootstrap_layout(self) -> str:
+        command = Path(sys.executable).resolve().as_posix()
+        script_path = (self.script_dir / "ccb").resolve().as_posix()
+        args = [script_path, *sys.argv[1:]]
+        args_line = ""
+        if args:
+            args_line = "        args " + " ".join(json.dumps(str(arg)) for arg in args) + "\n"
+        return (
+            "layout {\n"
+            f"    cwd {json.dumps(str(self.project_root))}\n"
+            f"    pane command={json.dumps(command)} {{\n"
+            f"{args_line}"
+            "    }\n"
+            "}\n"
+        )
+
+    def bootstrap_into_zellij(self) -> int:
+        self.terminal_type = "zellij"
+        backend = ZellijBackend()
+        session_name = self._zellij_session_name()
+        if backend.session_exists(session_name):
+            print(f"ℹ️ Reusing existing Zellij session: {session_name}", file=sys.stderr)
+            return backend.attach_session(session_name, cwd=str(self.project_root))
+
+        layout_path = self.runtime_dir / "zellij-bootstrap.kdl"
+        layout_path.write_text(self._build_zellij_bootstrap_layout(), encoding="utf-8")
+        print(f"🚀 Starting Zellij session: {session_name}", file=sys.stderr)
+        return backend.start_session(session_name, layout_path=str(layout_path), cwd=str(self.project_root))
 
     def _build_env_prefix(self, env: dict) -> str:
         if not env:
@@ -730,16 +819,21 @@ class AILauncher:
         return str(self.tmux_panes.get(prov, "") or "")
 
     def _set_current_pane_label(self, provider: str) -> None:
-        if self.terminal_type != "tmux":
-            return
-        if not os.environ.get("TMUX"):
+        if self.terminal_type not in {"tmux", "zellij"}:
             return
         try:
-            backend = TmuxBackend()
+            backend = self._pane_backend()
             pane_id = backend.get_current_pane_id()
             title = f"CCB-{provider.capitalize()}"
-            backend.set_pane_title(pane_id, title)
-            backend.set_pane_user_option(pane_id, "@ccb_agent", provider.capitalize())
+            if self.terminal_type == "tmux":
+                if not os.environ.get("TMUX"):
+                    return
+                backend.set_pane_title(pane_id, title)
+                backend.set_pane_user_option(pane_id, "@ccb_agent", provider.capitalize())
+            else:
+                rename = getattr(backend, "rename_pane", None)
+                if callable(rename):
+                    rename(pane_id, title)
         except Exception:
             pass
 
@@ -1104,14 +1198,22 @@ class AILauncher:
                 pass  # Silently continue, daemon thread will exit with process
 
     def _detect_terminal_type(self):
-        # Forced by environment variable
-        forced = (os.environ.get("CCB_TERMINAL") or os.environ.get("CODEX_TERMINAL") or "").strip().lower()
-        if forced in {"wezterm", "tmux"}:
+        # Only CCB_TERMINAL is treated as an explicit user override.
+        # CODEX_TERMINAL is frequently inherited from an outer Codex shell
+        # (eg. WezTerm) even when CCB is actually started inside an inner
+        # multiplexer such as zellij. Prefer detecting the *current* terminal
+        # first, and only use CODEX_TERMINAL as a last-resort fallback.
+        forced = (os.environ.get("CCB_TERMINAL") or "").strip().lower()
+        if forced in {"wezterm", "tmux", "zellij"}:
             return forced
 
         detected = detect_terminal()
         if detected:
             return detected
+
+        inherited = (os.environ.get("CODEX_TERMINAL") or "").strip().lower()
+        if inherited in {"wezterm", "tmux", "zellij"}:
+            return inherited
 
         # Nothing found
         return None
@@ -1119,7 +1221,7 @@ class AILauncher:
     def _detect_launch_terminal(self):
         """Select terminal program for launching new windows (tmux mode only)"""
         # WezTerm mode doesn't need external terminal program
-        if self.terminal_type == "wezterm":
+        if self.terminal_type in {"wezterm", "zellij"}:
             return None
         # tmux mode: select terminal
         terminals = ["gnome-terminal", "konsole", "alacritty", "xterm"]
@@ -1187,23 +1289,25 @@ class AILauncher:
             print(f"❌ {t('no_terminal_backend')}")
             print(f"   {t('solutions')}")
             print(f"   - {t('install_wezterm')}")
+            print(f"   - {t('or_install_zellij')}")
             print(f"   - {t('or_install_tmux')}")
             if (shutil.which("tmux") or shutil.which("tmux.exe")) and not (os.environ.get("TMUX") or os.environ.get("TMUX_PANE")):
                 print(f"   - {t('tmux_installed_not_inside')}")
             print(f"   - {t('or_set_ccb_terminal')}")
             return None
 
-        # WezTerm mode: no tmux dependency
-        if self.terminal_type == "wezterm":
-            print(f"🚀 {t('starting_backend', provider=provider.capitalize(), terminal='wezterm')}")
+        # WezTerm / Zellij mode: direct pane management, no tmux dependency
+        if self.terminal_type in {"wezterm", "zellij"}:
+            print(f"🚀 {t('starting_backend', provider=provider.capitalize(), terminal=self.terminal_type)}")
             return self._start_provider_wezterm(provider, parent_pane=parent_pane, direction=direction)
 
         # tmux mode: check if tmux is available
         if not shutil.which("tmux"):
             # Try fallback to WezTerm
-            if detect_terminal() == "wezterm":
-                self.terminal_type = "wezterm"
-                print(f"🚀 {t('starting_backend', provider=provider.capitalize(), terminal='wezterm - tmux unavailable')}")
+            fallback_terminal = detect_terminal()
+            if fallback_terminal in {"wezterm", "zellij"}:
+                self.terminal_type = fallback_terminal
+                print(f"🚀 {t('starting_backend', provider=provider.capitalize(), terminal=f'{fallback_terminal} - tmux unavailable')}")
                 return self._start_provider_wezterm(provider, parent_pane=parent_pane, direction=direction)
             else:
                 print(f"❌ {t('tmux_not_installed')}")
@@ -1245,26 +1349,31 @@ class AILauncher:
         keep_open = os.environ.get("CODEX_WEZTERM_KEEP_OPEN", "1").lower() not in {"0", "false", "no", "off"}
         if keep_open:
             start_cmd = _build_keep_open_cmd(provider, start_cmd)
-        use_direction = (direction or ("right" if not self.wezterm_panes else "bottom")).strip() or "right"
+        pane_store = self.wezterm_panes if self.terminal_type == "wezterm" else self.tmux_panes
+        use_direction = (direction or ("right" if not pane_store else "bottom")).strip() or "right"
         use_parent = parent_pane
         if not use_parent and use_direction == "bottom":
             try:
-                use_parent = next(reversed(self.wezterm_panes.values()))
+                use_parent = next(reversed(pane_store.values()))
             except StopIteration:
                 use_parent = None
 
         pane_title_marker = f"CCB-{provider.capitalize()}"
-        title_cmd = _build_pane_title_cmd(pane_title_marker)
+        title_cmd = _build_pane_title_cmd(pane_title_marker) if self.terminal_type == "wezterm" else ""
         env_overrides = self._provider_env_overrides(provider)
         full_cmd = title_cmd + self._build_env_prefix(env_overrides) + _build_export_path_cmd(self.script_dir / "bin") + start_cmd
-        backend = WeztermBackend()
+        backend = self._pane_backend()
         pane_id = backend.create_pane(full_cmd, str(Path.cwd()), direction=use_direction, percent=50, parent_pane=use_parent)
-        self.wezterm_panes[provider] = pane_id
+        pane_store[provider] = pane_id
+        if self.terminal_type == "zellij":
+            rename = getattr(backend, "rename_pane", None)
+            if callable(rename):
+                rename(pane_id, pane_title_marker)
 
         if provider == "codex":
             input_fifo = runtime / "input.fifo"
             output_fifo = runtime / "output.fifo"
-            # WezTerm mode injects text via pane, no strong FIFO dependency; Windows/WSL may not support mkfifo
+            # WezTerm/Zellij mode injects text via pane, no strong FIFO dependency; Windows/WSL may not support mkfifo
             self._write_codex_session(
                 runtime,
                 None,
@@ -1284,7 +1393,7 @@ class AILauncher:
             print(f"❌ {t('unknown_provider', provider=provider)}")
             return None
 
-        print(f"✅ {t('started_backend', provider=provider.capitalize(), terminal='wezterm pane', pane_id=pane_id)}")
+        print(f"✅ {t('started_backend', provider=provider.capitalize(), terminal=f'{self.terminal_type} pane', pane_id=pane_id)}")
         return pane_id
 
     def _work_dir_strings(self, work_dir: Path) -> list[str]:
@@ -1435,6 +1544,7 @@ class AILauncher:
             data["pane_id"] = pane_id
         if pane_title_marker:
             data["pane_title_marker"] = pane_title_marker
+        data.update(self._terminal_session_metadata(pane_id=pane_id))
 
         payload = json.dumps(data, ensure_ascii=False, indent=2)
         ok, err = safe_write_session(path, payload)
@@ -1456,6 +1566,7 @@ class AILauncher:
                                 "session_file": str(path),
                                 "claude_session_id": data.get("claude_session_id"),
                                 "claude_session_path": data.get("claude_session_path"),
+                                "zellij_session_name": data.get("zellij_session_name"),
                             }
                         },
                     }
@@ -2369,9 +2480,13 @@ class AILauncher:
         use_direction = (direction or "right").strip() or "right"
         use_parent = parent_pane
 
-        if self.terminal_type == "wezterm":
-            backend = WeztermBackend()
+        if self.terminal_type in {"wezterm", "zellij"}:
+            backend = self._pane_backend()
             pane_id = backend.create_pane(full_cmd, str(Path.cwd()), direction=use_direction, percent=50, parent_pane=use_parent)
+            if self.terminal_type == "zellij":
+                rename = getattr(backend, "rename_pane", None)
+                if callable(rename):
+                    rename(pane_id, title)
             self.extra_panes["cmd"] = pane_id
         else:
             backend = TmuxBackend()
@@ -2680,6 +2795,7 @@ class AILauncher:
             "active": True,
             "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         })
+        data.update(self._terminal_session_metadata(pane_id=pane_id))
         if codex_start_cmd:
             data["codex_start_cmd"] = str(codex_start_cmd)
             data["start_cmd"] = str(codex_start_cmd)
@@ -2699,6 +2815,7 @@ class AILauncher:
                         "pane_id": pane_id,
                         "pane_title_marker": pane_title_marker,
                         "session_file": str(session_file),
+                        "zellij_session_name": data.get("zellij_session_name"),
                     }
                 },
             })
@@ -2760,6 +2877,7 @@ class AILauncher:
             "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "start_cmd": str(start_cmd) if start_cmd else None,
         }
+        data.update(self._terminal_session_metadata(pane_id=pane_id))
 
         ok, err = safe_write_session(session_file, json.dumps(data, ensure_ascii=False, indent=2))
         if not ok:
@@ -2776,6 +2894,7 @@ class AILauncher:
                         "pane_id": pane_id,
                         "pane_title_marker": pane_title_marker,
                         "session_file": str(session_file),
+                        "zellij_session_name": data.get("zellij_session_name"),
                     }
                 },
             })
@@ -2809,6 +2928,7 @@ class AILauncher:
             "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "start_cmd": str(start_cmd) if start_cmd else None,
         }
+        data.update(self._terminal_session_metadata(pane_id=pane_id))
 
         ok, err = safe_write_session(session_file, json.dumps(data, ensure_ascii=False, indent=2))
         if not ok:
@@ -2825,6 +2945,7 @@ class AILauncher:
                         "pane_id": pane_id,
                         "pane_title_marker": pane_title_marker,
                         "session_file": str(session_file),
+                        "zellij_session_name": data.get("zellij_session_name"),
                     }
                 },
             })
@@ -2875,6 +2996,7 @@ class AILauncher:
             "droid_session_id": droid_session_id,
             "droid_session_path": droid_session_path,
         }
+        data.update(self._terminal_session_metadata(pane_id=pane_id))
 
         ok, err = safe_write_session(session_file, json.dumps(data, ensure_ascii=False, indent=2))
         if not ok:
@@ -2893,6 +3015,7 @@ class AILauncher:
                         "session_file": str(session_file),
                         "droid_session_id": droid_session_id,
                         "droid_session_path": droid_session_path,
+                        "zellij_session_name": data.get("zellij_session_name"),
                     }
                 },
             })
@@ -3159,10 +3282,16 @@ class AILauncher:
         use_direction = (direction or "right").strip() or "right"
         use_parent = parent_pane
 
-        if self.terminal_type == "wezterm":
-            backend = WeztermBackend()
+        if self.terminal_type in {"wezterm", "zellij"}:
+            backend = self._pane_backend()
             pane_id = backend.create_pane(full_cmd, run_cwd, direction=use_direction, percent=50, parent_pane=use_parent)
-            self.wezterm_panes["claude"] = pane_id
+            if self.terminal_type == "wezterm":
+                self.wezterm_panes["claude"] = pane_id
+            else:
+                rename = getattr(backend, "rename_pane", None)
+                if callable(rename):
+                    rename(pane_id, "CCB-Claude")
+                self.tmux_panes["claude"] = pane_id
         else:
             backend = TmuxBackend()
             pane_id = backend.create_pane("", run_cwd, direction=use_direction, percent=50, parent_pane=use_parent)
@@ -3231,6 +3360,11 @@ class AILauncher:
             if self.terminal_type == "wezterm":
                 backend = WeztermBackend()
                 for pane_id in list(self.wezterm_panes.values()) + list(self.extra_panes.values()):
+                    if pane_id:
+                        backend.kill_pane(pane_id)
+            elif self.terminal_type == "zellij":
+                backend = ZellijBackend()
+                for pane_id in list(self.tmux_panes.values()) + list(self.extra_panes.values()):
                     if pane_id:
                         backend.kill_pane(pane_id)
             else:
@@ -3318,12 +3452,15 @@ class AILauncher:
         print(f"🔌 Backends: {', '.join(self.providers)}")
         print("=" * 50)
 
-        # Require WezTerm pane or an existing tmux client session.
-        # In plain terminals, users must run tmux first (no auto-launch).
+        # Require WezTerm/Zellij pane or an existing tmux client session.
+        # In plain terminals, users must run tmux/zellij first (no auto-launch).
         inside_tmux = bool(os.environ.get("TMUX") or os.environ.get("TMUX_PANE"))
         inside_wezterm = bool(os.environ.get("WEZTERM_PANE"))
+        inside_zellij = bool(os.environ.get("ZELLIJ_PANE_ID") or ((os.environ.get("ZELLIJ") or "").strip() and (os.environ.get("ZELLIJ_SESSION_NAME") or "").strip()))
 
         if self.terminal_type == "wezterm" and not inside_wezterm:
+            self.terminal_type = None
+        if self.terminal_type == "zellij" and not inside_zellij:
             self.terminal_type = None
         if self.terminal_type == "tmux" and not inside_tmux:
             self.terminal_type = None
@@ -3332,6 +3469,7 @@ class AILauncher:
             print(f"❌ {t('no_terminal_backend')}", file=sys.stderr)
             print(f"   {t('solutions')}", file=sys.stderr)
             print(f"   - {t('install_wezterm')}", file=sys.stderr)
+            print(f"   - {t('or_install_zellij')}", file=sys.stderr)
             print(f"   - {t('or_install_tmux')}", file=sys.stderr)
             if (shutil.which('tmux') or shutil.which('tmux.exe')):
                 print(f"   - {t('tmux_installed_not_inside')}", file=sys.stderr)
@@ -3350,7 +3488,7 @@ class AILauncher:
         self.anchor_provider = self.providers[-1]
         self.anchor_pane_id = self._current_pane_id()
         if not self.anchor_pane_id:
-            print("❌ Unable to determine current pane id. Run inside tmux or WezTerm.", file=sys.stderr)
+            print("❌ Unable to determine current pane id. Run inside tmux, WezTerm or Zellij.", file=sys.stderr)
             return 2
 
         cmd_settings = self._cmd_settings()
@@ -3380,7 +3518,7 @@ class AILauncher:
 
         cleanup_kwargs = {}
 
-        atexit.register(lambda: self.cleanup(**cleanup_kwargs))
+        atexit.register(self.cleanup, **cleanup_kwargs)
         signal.signal(signal.SIGINT, lambda s, f: (self.cleanup(**cleanup_kwargs), sys.exit(0)))
         signal.signal(signal.SIGTERM, lambda s, f: (self.cleanup(**cleanup_kwargs), sys.exit(0)))
 
@@ -3481,15 +3619,18 @@ class AILauncher:
 
 
 def cmd_start(args):
-    # Enforce terminal environment requirement
     terminal = detect_terminal()
-    if terminal is None:
-        print("[ERROR] CCB must run inside tmux or WezTerm.", file=sys.stderr)
+    bootstrap_zellij = _should_bootstrap_zellij_from_plain_terminal(terminal)
+    if terminal is None and not bootstrap_zellij:
+        print("[ERROR] CCB must run inside tmux, WezTerm or Zellij.", file=sys.stderr)
         print("", file=sys.stderr)
-        print("Please start tmux first:", file=sys.stderr)
+        print("Please start one supported terminal backend first:", file=sys.stderr)
         print("  tmux", file=sys.stderr)
+        print("  zellij", file=sys.stderr)
         print("", file=sys.stderr)
         print("Or use WezTerm terminal emulator.", file=sys.stderr)
+        if os.name == "nt" and (shutil.which("zellij") or shutil.which("zellij.exe")):
+            print("Tip: in Windows Terminal + PowerShell, set CCB_TERMINAL=zellij to let ccb bootstrap Zellij automatically.", file=sys.stderr)
         return 1
 
     def _env_truthy(name: str) -> bool:
@@ -3614,6 +3755,47 @@ def cmd_start(args):
 
     # Parse explicit provider args early so lock-collision path can reuse an existing pane.
     requested_providers, _requested_cmd_enabled = _parse_providers_with_cmd(args.providers or [])
+    providers, cmd_enabled = requested_providers, _requested_cmd_enabled
+    config = load_start_config(work_dir)
+    config_data = config.data if isinstance(config.data, dict) else {}
+
+    if not providers:
+        raw_providers = config_data.get("providers")
+        if isinstance(raw_providers, str):
+            raw_providers = [raw_providers]
+        if not isinstance(raw_providers, list):
+            raw_providers = []
+        if not raw_providers:
+            raw_providers = list(DEFAULT_PROVIDERS)
+            if not config.path:
+                created_path, created = ensure_default_start_config(work_dir)
+                if created and created_path:
+                    print(f"✅ Created default config: {created_path}", file=sys.stderr)
+        providers = _parse_providers([str(p) for p in raw_providers])
+
+    if not providers:
+        print("❌ No providers configured. Define providers in ccb.config or pass them on the command line.", file=sys.stderr)
+        return 2
+
+    flags = config_data.get("flags") if isinstance(config_data.get("flags"), dict) else {}
+    resume = bool(args.resume or flags.get("resume") or flags.get("restore") or flags.get("auto_resume"))
+    auto = bool(args.auto or flags.get("auto") or flags.get("auto_mode"))
+    cmd_config = config_data.get("cmd") if isinstance(config_data, dict) else None
+    if cmd_enabled:
+        if isinstance(cmd_config, dict):
+            cmd_config = dict(cmd_config)
+            cmd_config["enabled"] = True
+        elif not cmd_config:
+            cmd_config = True
+
+    launcher = AILauncher(
+        providers=providers,
+        resume=resume,
+        auto=auto,
+        cmd_config=cmd_config,
+    )
+    if bootstrap_zellij:
+        return launcher.bootstrap_into_zellij()
 
     def _existing_provider_pane_for_project(project_work_dir: Path, provider: str) -> tuple[dict | None, str]:
         prov = (provider or "").strip().lower()
@@ -3674,46 +3856,6 @@ def cmd_start(args):
             print(f"💡 Try switching to the existing {focus_provider} pane in that ccb session.", file=sys.stderr)
         return 2
     atexit.register(ccb_lock.release)
-
-    providers, cmd_enabled = requested_providers, _requested_cmd_enabled
-    config = load_start_config(work_dir)
-    config_data = config.data if isinstance(config.data, dict) else {}
-
-    if not providers:
-        raw_providers = config_data.get("providers")
-        if isinstance(raw_providers, str):
-            raw_providers = [raw_providers]
-        if not isinstance(raw_providers, list):
-            raw_providers = []
-        if not raw_providers:
-            raw_providers = list(DEFAULT_PROVIDERS)
-            if not config.path:
-                created_path, created = ensure_default_start_config(work_dir)
-                if created and created_path:
-                    print(f"✅ Created default config: {created_path}", file=sys.stderr)
-        providers = _parse_providers([str(p) for p in raw_providers])
-
-    if not providers:
-        print("❌ No providers configured. Define providers in ccb.config or pass them on the command line.", file=sys.stderr)
-        return 2
-
-    flags = config_data.get("flags") if isinstance(config_data.get("flags"), dict) else {}
-    resume = bool(args.resume or flags.get("resume") or flags.get("restore") or flags.get("auto_resume"))
-    auto = bool(args.auto or flags.get("auto") or flags.get("auto_mode"))
-    cmd_config = config_data.get("cmd") if isinstance(config_data, dict) else None
-    if cmd_enabled:
-        if isinstance(cmd_config, dict):
-            cmd_config = dict(cmd_config)
-            cmd_config["enabled"] = True
-        elif not cmd_config:
-            cmd_config = True
-
-    launcher = AILauncher(
-        providers=providers,
-        resume=resume,
-        auto=auto,
-        cmd_config=cmd_config,
-    )
     return launcher.run_up()
 
 
@@ -3880,7 +4022,7 @@ def cmd_kill(args):
     }
 
     for provider in providers:
-        # 1. Kill UI sessions (tmux/wezterm)
+        # 1. Kill UI sessions (tmux/wezterm/zellij)
         session_file = find_project_session_file(Path.cwd(), f".{provider}-session")
         if session_file and session_file.exists():
             try:
@@ -3890,6 +4032,9 @@ def cmd_kill(args):
 
                 if terminal == "wezterm" and pane_id:
                     backend = WeztermBackend()
+                    backend.kill_pane(pane_id)
+                elif terminal == "zellij" and pane_id:
+                    backend = ZellijBackend()
                     backend.kill_pane(pane_id)
                 elif pane_id and shutil.which("tmux"):
                     backend = TmuxBackend()

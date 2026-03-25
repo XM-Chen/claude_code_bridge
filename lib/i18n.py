@@ -15,14 +15,15 @@ _current_lang = None
 MESSAGES = {
     "en": {
         # Terminal detection
-        "no_terminal_backend": "No terminal backend detected (WezTerm or tmux)",
+        "no_terminal_backend": "No terminal backend detected (WezTerm, Zellij or tmux)",
         "solutions": "Solutions:",
         "install_wezterm": "Install WezTerm (recommended): https://wezfurlong.org/wezterm/",
+        "or_install_zellij": "Or install Zellij: https://zellij.dev/",
         "or_install_tmux": "Or install tmux",
         "tmux_installed_not_inside": "tmux is installed, but you're not inside a tmux session (run `tmux` first, then run `ccb` inside tmux)",
-        "or_set_ccb_terminal": "Or set CCB_TERMINAL=wezterm and configure CODEX_WEZTERM_BIN",
-        "tmux_not_installed": "tmux not installed and WezTerm unavailable",
-        "install_wezterm_or_tmux": "Solution: Install WezTerm (recommended) or tmux",
+        "or_set_ccb_terminal": "Or set CCB_TERMINAL to wezterm/zellij and configure the matching terminal binary",
+        "tmux_not_installed": "tmux not installed and no direct terminal backend is active",
+        "install_wezterm_or_tmux": "Solution: Install WezTerm (recommended), Zellij or tmux",
         "creating_tmux_session": "Creating tmux session: {session}",
         "attaching_to_tmux": "Attaching to tmux session: {session}",
 
@@ -90,14 +91,15 @@ MESSAGES = {
     },
     "zh": {
         # Terminal detection
-        "no_terminal_backend": "未检测到终端后端 (WezTerm 或 tmux)",
+        "no_terminal_backend": "未检测到终端后端 (WezTerm、Zellij 或 tmux)",
         "solutions": "解决方案：",
         "install_wezterm": "安装 WezTerm (推荐): https://wezfurlong.org/wezterm/",
+        "or_install_zellij": "或安装 Zellij: https://zellij.dev/",
         "or_install_tmux": "或安装 tmux",
         "tmux_installed_not_inside": "已安装 tmux，但当前不在 tmux 会话中（请先运行 `tmux`，再在 tmux 内执行 `ccb`）",
-        "or_set_ccb_terminal": "或设置 CCB_TERMINAL=wezterm 并配置 CODEX_WEZTERM_BIN",
-        "tmux_not_installed": "tmux 未安装且 WezTerm 不可用",
-        "install_wezterm_or_tmux": "解决方案：安装 WezTerm (推荐) 或 tmux",
+        "or_set_ccb_terminal": "或将 CCB_TERMINAL 设置为 wezterm/zellij，并配置对应终端可执行文件",
+        "tmux_not_installed": "tmux 未安装，且当前也没有激活可直接控制的终端后端",
+        "install_wezterm_or_tmux": "解决方案：安装 WezTerm (推荐)、Zellij 或 tmux",
         "creating_tmux_session": "正在创建 tmux 会话: {session}",
         "attaching_to_tmux": "正在连接到 tmux 会话: {session}",
 

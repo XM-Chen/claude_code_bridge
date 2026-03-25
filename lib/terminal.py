@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Optional
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None:
@@ -263,6 +266,7 @@ def _load_cached_wezterm_bin() -> str | None:
 
 
 _cached_wezterm_bin: str | None = None
+_cached_zellij_bin: str | None = None
 
 
 def _get_wezterm_bin() -> str | None:
@@ -308,6 +312,24 @@ def _is_windows_wezterm() -> bool:
                 if Path(path).exists():
                     return True
     return False
+
+
+def _get_zellij_bin() -> str | None:
+    """Get Zellij path (with cache)."""
+    global _cached_zellij_bin
+    if _cached_zellij_bin:
+        return _cached_zellij_bin
+    override = os.environ.get("CCB_ZELLIJ_BIN") or os.environ.get("ZELLIJ_BIN")
+    if override:
+        override_path = Path(override)
+        if override_path.exists() or shutil.which(override):
+            _cached_zellij_bin = str(override)
+            return _cached_zellij_bin
+    found = shutil.which("zellij") or shutil.which("zellij.exe")
+    if found:
+        _cached_zellij_bin = found
+        return found
+    return None
 
 
 def _default_shell() -> tuple[str, str]:
@@ -1326,6 +1348,525 @@ class WeztermBackend(TerminalBackend):
             raise RuntimeError(f"WezTerm split-pane failed:\nCommand: {' '.join(args)}\nStderr: {e.stderr}") from e
 
 
+class ZellijBackend(TerminalBackend):
+    _zellij_bin: Optional[str] = None
+
+    def __init__(self) -> None:
+        self._last_list_error: Optional[str] = None
+
+    def last_list_error(self) -> Optional[str]:
+        return self._last_list_error
+
+    @classmethod
+    def _bin(cls) -> str:
+        if cls._zellij_bin:
+            return cls._zellij_bin
+        found = _get_zellij_bin()
+        cls._zellij_bin = found or "zellij"
+        return cls._zellij_bin
+
+    @classmethod
+    def _base_args(cls, session_name: str | None = None) -> list[str]:
+        args = [cls._bin()]
+        session = str(session_name or "").strip()
+        if session:
+            args.extend(["--session", session])
+        return args
+
+    @classmethod
+    def _action_args(cls, action: str, *, session_name: str | None = None) -> list[str]:
+        return [*cls._base_args(session_name), "action", action]
+
+    @staticmethod
+    def _normalize_pane_id(value: object, *, is_plugin: bool = False) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        lowered = raw.lower()
+        if lowered.startswith("terminal_") or lowered.startswith("plugin_"):
+            return raw
+        if raw.isdigit():
+            return f"{'plugin' if is_plugin else 'terminal'}_{raw}"
+        return raw
+
+    @classmethod
+    def _pane_id_variants(cls, pane_id: str) -> list[str]:
+        normalized = cls._normalize_pane_id(pane_id)
+        if not normalized:
+            return []
+        variants = [normalized]
+        lowered = normalized.lower()
+        if lowered.startswith("terminal_") or lowered.startswith("plugin_"):
+            suffix = normalized.split("_", 1)[1]
+            variants.append(suffix)
+        return variants
+
+    def get_current_pane_id(self) -> str:
+        pane_id = self._normalize_pane_id(os.environ.get("ZELLIJ_PANE_ID", ""))
+        if pane_id:
+            return pane_id
+        raise RuntimeError("zellij current pane id not available")
+
+    def _interactive_run(self, args: list[str], *, cwd: str | None = None) -> int:
+        result = subprocess.run(args, cwd=cwd)
+        return int(result.returncode)
+
+    def list_sessions(self) -> list[str]:
+        try:
+            result = _run(
+                [self._bin(), "list-sessions"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+            )
+        except Exception:
+            return []
+        if result.returncode != 0:
+            return []
+        sessions: list[str] = []
+        for line in (result.stdout or "").splitlines():
+            cleaned = _ANSI_ESCAPE_RE.sub("", line).strip()
+            if not cleaned:
+                continue
+            name = cleaned.split(" ", 1)[0].strip()
+            if name:
+                sessions.append(name)
+        return sessions
+
+    def session_exists(self, session_name: str) -> bool:
+        session = str(session_name or "").strip()
+        if not session:
+            return False
+        return session in self.list_sessions()
+
+    def session_name_for_pane(self, pane_id: str) -> str:
+        normalized = self._normalize_pane_id(pane_id)
+        if not normalized:
+            return ""
+        variants = set(self._pane_id_variants(normalized))
+        for pane in (self._list_panes() or []):
+            current = str(pane.get("pane_id") or "").strip()
+            if current in variants:
+                return str(pane.get("session_name") or "").strip()
+        return ""
+
+    def attach_session(self, session_name: str, *, create: bool = False, cwd: str | None = None) -> int:
+        session = str(session_name or "").strip()
+        if not session:
+            return 1
+        args = [self._bin(), "attach"]
+        if create:
+            args.append("--create")
+        args.append(session)
+        return self._interactive_run(args, cwd=cwd)
+
+    def start_session(self, session_name: str, *, layout_path: str | None = None, cwd: str | None = None) -> int:
+        session = str(session_name or "").strip()
+        if not session:
+            return 1
+        args = [self._bin(), "--session", session]
+        layout = str(layout_path or "").strip()
+        if layout:
+            args.extend(["--layout", layout])
+        return self._interactive_run(args, cwd=cwd)
+
+    def kill_session(self, session_name: str) -> bool:
+        session = str(session_name or "").strip()
+        if not session:
+            return False
+        result = _run([self._bin(), "kill-session", session], capture_output=True)
+        return result.returncode == 0
+
+    def pane_log_path(self, pane_id: str) -> Optional[Path]:
+        pid = self._normalize_pane_id(pane_id)
+        if not pid:
+            return None
+        try:
+            return _pane_log_path_for(pid, "zellij", None)
+        except Exception:
+            return None
+
+    def ensure_pane_log(self, pane_id: str) -> Optional[Path]:
+        log_path = self.pane_log_path(pane_id)
+        if not log_path:
+            return None
+        try:
+            _cleanup_pane_logs(log_path.parent)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.touch(exist_ok=True)
+        except Exception:
+            pass
+        return log_path
+
+    @staticmethod
+    def _extract_panes_from_json(value: object, *, session_name: str = "") -> list[dict]:
+        seen: set[str] = set()
+        panes: list[dict] = []
+
+        def _maybe_add(item: dict, inherited_session: str) -> None:
+            raw_id = item.get("pane_id")
+            is_plugin = False
+            if raw_id is None:
+                raw_id = item.get("id")
+                is_plugin = bool(item.get("is_plugin"))
+            pane_id = ZellijBackend._normalize_pane_id(raw_id, is_plugin=is_plugin)
+            if not pane_id or pane_id in seen:
+                return
+            title = (
+                item.get("title")
+                or item.get("name")
+                or item.get("pane_name")
+                or item.get("pane_title")
+                or ""
+            )
+            cwd = (
+                item.get("cwd")
+                or item.get("current_path")
+                or item.get("pane_current_path")
+                or item.get("pane_cwd")
+                or ""
+            )
+            current_session = item.get("session_name") or item.get("session") or ""
+            if not current_session and (item.get("tabs") or item.get("panes")):
+                current_session = item.get("name") or ""
+            session_value = str(current_session or inherited_session or "").strip()
+            panes.append(
+                {
+                    "pane_id": pane_id,
+                    "title": str(title or "").strip(),
+                    "cwd": str(cwd or "").strip(),
+                    "session_name": session_value,
+                }
+            )
+            seen.add(pane_id)
+
+        def _walk(node: object, inherited_session: str) -> None:
+            if isinstance(node, list):
+                for child in node:
+                    _walk(child, inherited_session)
+                return
+            if not isinstance(node, dict):
+                return
+
+            if "pane_id" in node or "id" in node:
+                _maybe_add(node, inherited_session)
+
+            next_session = inherited_session
+            if any(key in node for key in ("tabs", "panes", "floating_panes", "tiled_panes")):
+                next_session = str(node.get("session_name") or node.get("name") or inherited_session or "").strip()
+
+            for key, child in node.items():
+                if isinstance(child, (list, dict)):
+                    _walk(child, next_session)
+
+        _walk(value, session_name)
+        return panes
+
+    @classmethod
+    def _parse_list_output(cls, text: str) -> list[dict]:
+        text = (text or "").strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+        if parsed is not None:
+            panes = cls._extract_panes_from_json(parsed)
+            if panes:
+                return panes
+
+        panes: list[dict] = []
+        for line in text.splitlines():
+            row = line.strip()
+            if not row:
+                continue
+            match = re.search(r"(terminal_\d+|plugin_\d+|\d+)", row)
+            if not match:
+                continue
+            panes.append({"pane_id": cls._normalize_pane_id(match.group(1))})
+        return panes
+
+    def _list_panes(self, *, session_name: str = "") -> Optional[list[dict]]:
+        self._last_list_error = None
+        commands = [
+            [*self._action_args("list-panes", session_name=session_name), "--json"],
+            [*self._action_args("list-panes", session_name=session_name)],
+        ]
+        for args in commands:
+            try:
+                result = _run(
+                    args,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=1.5,
+                )
+            except Exception as exc:
+                self._last_list_error = f"zellij {' '.join(args[1:])} failed: {exc}"
+                continue
+            if result.returncode != 0:
+                err = (result.stderr or result.stdout or "").strip()
+                self._last_list_error = f"zellij {' '.join(args[1:])} failed ({result.returncode}): {err}"
+                continue
+            panes = self._parse_list_output(result.stdout)
+            if panes or not (result.stdout or "").strip():
+                return panes
+            self._last_list_error = "zellij list-panes returned unparseable output"
+        return None
+
+    @staticmethod
+    def _cwd_matches(pane_cwd: str, work_dir: str) -> bool:
+        if not pane_cwd or not work_dir:
+            return False
+        try:
+            return os.path.normpath(pane_cwd) == os.path.normpath(work_dir)
+        except Exception:
+            return False
+
+    def find_pane_by_title_marker(self, marker: str, cwd_hint: str = "") -> Optional[str]:
+        panes = self._list_panes()
+        if panes is None:
+            return None
+        marker = (marker or "").strip()
+        cwd_hint = (cwd_hint or "").strip()
+        if not marker:
+            return None
+        if cwd_hint:
+            for pane in panes:
+                title = str(pane.get("title") or "")
+                if title.startswith(marker) and self._cwd_matches(str(pane.get("cwd") or ""), cwd_hint):
+                    return str(pane.get("pane_id") or "")
+        for pane in panes:
+            title = str(pane.get("title") or "")
+            if title.startswith(marker):
+                return str(pane.get("pane_id") or "")
+        return None
+
+    def pane_belongs_to_cwd(self, pane_id: str, work_dir: str) -> bool:
+        panes = self._list_panes()
+        if not panes:
+            return True
+        variants = set(self._pane_id_variants(pane_id))
+        for pane in panes:
+            current = str(pane.get("pane_id") or "")
+            if current in variants:
+                cwd = str(pane.get("cwd") or "")
+                if not cwd:
+                    return True
+                return self._cwd_matches(cwd, work_dir)
+        return False
+
+    def is_alive(self, pane_id: str) -> bool:
+        panes = self._list_panes()
+        if not panes:
+            return False
+        variants = set(self._pane_id_variants(pane_id))
+        return any(str(p.get("pane_id") or "") in variants for p in panes)
+
+    def activate(self, pane_id: str) -> None:
+        normalized = self._normalize_pane_id(pane_id)
+        if not normalized:
+            return
+        current = self._normalize_pane_id(os.environ.get("ZELLIJ_PANE_ID", ""))
+        if current and current == normalized:
+            return
+        session_name = (os.environ.get("ZELLIJ_SESSION_NAME") or "").strip()
+        if not session_name:
+            session_name = self.session_name_for_pane(normalized)
+        if not session_name:
+            return
+        if not _inside_zellij():
+            self.attach_session(session_name)
+            return
+
+        variants = self._pane_id_variants(normalized)
+        attempts = [
+            [*self._action_args("switch-session"), session_name, "--pane-id", variant]
+            for variant in variants
+        ]
+        attempts.extend(
+            [*self._action_args("switch-session"), "--session-name", session_name, "--pane-id", variant]
+            for variant in variants
+        )
+        for args in attempts:
+            try:
+                result = _run(args, capture_output=True, timeout=1.5)
+            except Exception:
+                continue
+            if result.returncode == 0:
+                return
+
+    def rename_pane(self, pane_id: str, title: str) -> None:
+        title = (title or "").strip()
+        if not title:
+            return
+        normalized = self._normalize_pane_id(pane_id)
+        if not normalized:
+            return
+        self.activate(normalized)
+        variants = [
+            [*self._action_args("rename-pane"), title],
+            [*self._action_args("rename-pane"), "--name", title],
+        ]
+        for args in variants:
+            try:
+                result = _run(args, capture_output=True, timeout=1.5)
+            except Exception:
+                continue
+            if result.returncode == 0:
+                return
+
+    def _send_key_focused(self, key: str) -> bool:
+        variants = [
+            [*self._action_args("send-keys"), key],
+            [*self._action_args("send-keys"), "--", key],
+        ]
+        for args in variants:
+            try:
+                result = _run(args, capture_output=True, timeout=1.5)
+            except Exception:
+                continue
+            if result.returncode == 0:
+                return True
+        return False
+
+    def send_key(self, pane_id: str, key: str) -> bool:
+        normalized = self._normalize_pane_id(pane_id)
+        key = (key or "").strip()
+        if not normalized or not key:
+            return False
+        session_name = self.session_name_for_pane(normalized)
+        for variant in self._pane_id_variants(normalized):
+            attempts = [
+                [*self._action_args("send-keys", session_name=session_name), "--pane-id", variant, key],
+                [*self._action_args("send-keys", session_name=session_name), "--pane-id", variant, "--", key],
+            ]
+            for args in attempts:
+                try:
+                    result = _run(args, capture_output=True, timeout=1.5)
+                except Exception:
+                    continue
+                if result.returncode == 0:
+                    return True
+        self.activate(normalized)
+        return self._send_key_focused(key)
+
+    def send_text(self, pane_id: str, text: str) -> None:
+        normalized = self._normalize_pane_id(pane_id)
+        sanitized = text.replace("\r", "").strip()
+        if not normalized or not sanitized:
+            return
+        session_name = self.session_name_for_pane(normalized)
+        for variant in self._pane_id_variants(normalized):
+            args = [*self._action_args("write-chars", session_name=session_name), "--pane-id", variant, sanitized]
+            result = _run(args, capture_output=True)
+            if result.returncode == 0:
+                self.send_key(normalized, "Enter")
+                return
+        self.activate(normalized)
+        _run([*self._action_args("write-chars"), sanitized], check=True)
+        self.send_key(normalized, "Enter")
+
+    def get_text(self, pane_id: str, lines: int = 20) -> Optional[str]:
+        normalized = self._normalize_pane_id(pane_id)
+        if not normalized:
+            return None
+        session_name = self.session_name_for_pane(normalized)
+        for variant in self._pane_id_variants(normalized):
+            try:
+                result = _run(
+                    [*self._action_args("dump-screen", session_name=session_name), "--pane-id", variant],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=2.0,
+                )
+            except Exception:
+                continue
+            if result.returncode != 0:
+                continue
+            text = result.stdout or ""
+            if lines and text:
+                return "\n".join(text.splitlines()[-lines:])
+            return text
+        return None
+
+    def kill_pane(self, pane_id: str) -> None:
+        normalized = self._normalize_pane_id(pane_id)
+        if not normalized:
+            return
+        session_name = self.session_name_for_pane(normalized)
+        for variant in self._pane_id_variants(normalized):
+            result = _run(
+                [*self._action_args("close-pane", session_name=session_name), "--pane-id", variant],
+                stderr=subprocess.DEVNULL,
+            )
+            if result.returncode == 0:
+                return
+        self.activate(normalized)
+        _run([*self._action_args("close-pane")], stderr=subprocess.DEVNULL)
+
+    def create_pane(self, cmd: str, cwd: str, direction: str = "right", percent: int = 50, parent_pane: Optional[str] = None) -> str:
+        existing = {str(p.get("pane_id") or "") for p in (self._list_panes() or [])}
+        session_name = ""
+        if parent_pane:
+            session_name = self.session_name_for_pane(parent_pane)
+            self.activate(parent_pane)
+        if not session_name:
+            session_name = (os.environ.get("ZELLIJ_SESSION_NAME") or "").strip()
+        # Prefer `zellij run` over `action new-pane` on Windows.
+        # In real sessions, `run` reliably returns a pane id and creates the pane,
+        # while `action new-pane` may return success without creating anything.
+        args = [*self._base_args(session_name), "run", "--cwd", cwd]
+        if parent_pane:
+            args.append("--near-current-pane")
+        if direction == "right":
+            args.extend(["--direction", "right"])
+        elif direction == "bottom":
+            args.extend(["--direction", "down"])
+        shell, flag = _default_shell()
+        if cmd:
+            args.extend(["--", shell, flag, cmd])
+        else:
+            args.extend(["--", shell])
+
+        result = _run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(f"Zellij run failed ({result.returncode}): {detail or 'no stdout/stderr'}")
+
+        raw = (result.stdout or "").strip()
+        if raw:
+            match = re.search(r"(terminal_\d+|plugin_\d+|\d+)", raw)
+            if match:
+                pane_id = self._normalize_pane_id(match.group(1))
+                if pane_id:
+                    return pane_id
+
+        # `zellij run` normally returns the pane id immediately, but keep a short
+        # list-diff fallback in case a platform/build returns empty stdout.
+        for delay_s in (0.0, 0.1, 0.2, 0.5, 1.0):
+            if delay_s:
+                time.sleep(delay_s)
+            panes = self._list_panes() or []
+            for pane in panes:
+                pane_id = str(pane.get("pane_id") or "")
+                if pane_id and pane_id not in existing:
+                    return pane_id
+        raise RuntimeError("Zellij run did not return pane id")
+
+
 _backend_cache: Optional[TerminalBackend] = None
 
 
@@ -1402,11 +1943,23 @@ def _inside_wezterm() -> bool:
     return bool((os.environ.get("WEZTERM_PANE") or "").strip())
 
 
+def _inside_zellij() -> bool:
+    pane_id = (os.environ.get("ZELLIJ_PANE_ID") or "").strip()
+    if pane_id:
+        return True
+    session_name = (os.environ.get("ZELLIJ_SESSION_NAME") or "").strip()
+    marker = (os.environ.get("ZELLIJ") or "").strip()
+    return bool(session_name and marker)
+
+
 def detect_terminal() -> Optional[str]:
     # Priority 1: detect *current* terminal session from env vars.
-    # Check tmux first - it's the "inner" environment when running WezTerm with tmux.
+    # Prefer inner multiplexers over outer emulators.
+    # eg. WezTerm -> zellij should resolve to zellij, not wezterm.
     if _inside_tmux():
         return "tmux"
+    if _inside_zellij():
+        return "zellij"
     if _inside_wezterm():
         return "wezterm"
 
@@ -1443,6 +1996,8 @@ def get_backend(terminal_type: Optional[str] = None) -> Optional[TerminalBackend
     t = terminal_type or detect_terminal()
     if t == "wezterm":
         _backend_cache = WeztermBackend()
+    elif t == "zellij":
+        _backend_cache = ZellijBackend()
     elif t == "tmux":
         _backend_cache = TmuxBackend()
     return _backend_cache
@@ -1452,6 +2007,8 @@ def get_backend_for_session(session_data: dict) -> Optional[TerminalBackend]:
     terminal = session_data.get("terminal", "tmux")
     if terminal == "wezterm":
         return WeztermBackend()
+    if terminal == "zellij":
+        return ZellijBackend()
     return TmuxBackend()
 
 

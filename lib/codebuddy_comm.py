@@ -363,7 +363,7 @@ class CodebuddyCommunicator:
         self._log_reader: Optional[CodebuddyLogReader] = None
         self._log_reader_primed = False
 
-        if self.terminal == "wezterm" and self.backend and self.pane_title_marker:
+        if self.terminal in {"wezterm", "zellij"} and self.backend and self.pane_title_marker:
             resolver = getattr(self.backend, "find_pane_by_title_marker", None)
             if callable(resolver):
                 resolved = resolver(self.pane_title_marker)
@@ -462,7 +462,7 @@ class CodebuddyCommunicator:
                 return False, "Session pane id not found"
             if probe_terminal and self.backend:
                 pane_alive = self.backend.is_alive(self.pane_id)
-                if self.terminal == "wezterm" and self.pane_title_marker and not pane_alive:
+                if self.terminal in {"wezterm", "zellij"} and self.pane_title_marker and not pane_alive:
                     resolver = getattr(self.backend, "find_pane_by_title_marker", None)
                     if callable(resolver):
                         resolved = resolver(self.pane_title_marker)
@@ -470,10 +470,10 @@ class CodebuddyCommunicator:
                             self.pane_id = resolved
                             pane_alive = self.backend.is_alive(self.pane_id)
                 if not pane_alive:
-                    if self.terminal == "wezterm":
+                    if self.terminal in {"wezterm", "zellij"}:
                         err = getattr(self.backend, "last_list_error", None)
                         if err:
-                            return False, f"WezTerm CLI error: {err}"
+                            return False, f"{self.terminal} CLI error: {err}"
                     return False, f"{self.terminal} session {self.pane_id} not found"
             return True, "Session OK"
         except Exception as exc:

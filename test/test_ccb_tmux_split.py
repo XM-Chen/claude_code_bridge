@@ -58,7 +58,12 @@ def test_start_codex_tmux_writes_bridge_pid(monkeypatch, tmp_path: Path) -> None
     monkeypatch.setattr(ccb.tempfile, "gettempdir", lambda: str(tmp_path))
 
     # Avoid creating real FIFOs in unit tests.
-    monkeypatch.setattr(ccb.os, "mkfifo", lambda p, _mode=0o600: Path(p).write_text("", encoding="utf-8"))
+    monkeypatch.setattr(
+        ccb.os,
+        "mkfifo",
+        lambda p, _mode=0o600: Path(p).write_text("", encoding="utf-8"),
+        raising=False,
+    )
 
     # Fake tmux backend methods (no real tmux dependency).
     class _FakeTmuxBackend:
@@ -142,3 +147,95 @@ def test_run_up_backfills_existing_claude_session_work_dir_fields(monkeypatch, t
     data = json.loads(session_file.read_text(encoding="utf-8"))
     assert data.get("work_dir") == str(tmp_path.resolve())
     assert data.get("work_dir_norm")
+
+
+def test_detect_terminal_type_prefers_current_zellij_over_inherited_codex_terminal(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    ccb = _load_ccb_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WEZTERM_PANE", "25")
+    monkeypatch.setenv("ZELLIJ", "0")
+    monkeypatch.setenv("ZELLIJ_PANE_ID", "4")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "work")
+    monkeypatch.setenv("CODEX_TERMINAL", "wezterm")
+    monkeypatch.setenv("CODEX_WEZTERM_PANE", "25")
+    monkeypatch.setattr(ccb, "detect_terminal", lambda: "zellij")
+
+    launcher = ccb.AILauncher(providers=["codex"])
+
+    assert launcher.terminal_type == "zellij"
+
+
+def test_detect_terminal_type_keeps_explicit_ccb_terminal_override(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    ccb = _load_ccb_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CCB_TERMINAL", "wezterm")
+    monkeypatch.setenv("CODEX_TERMINAL", "zellij")
+    monkeypatch.setattr(ccb, "detect_terminal", lambda: "zellij")
+
+    launcher = ccb.AILauncher(providers=["codex"])
+
+    assert launcher.terminal_type == "wezterm"
+
+
+def test_cmd_start_bootstraps_zellij_before_lock(monkeypatch, tmp_path: Path) -> None:
+    ccb = _load_ccb_module()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".ccb").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.delenv("WEZTERM_PANE", raising=False)
+    monkeypatch.delenv("ZELLIJ", raising=False)
+    monkeypatch.delenv("ZELLIJ_PANE_ID", raising=False)
+    monkeypatch.delenv("ZELLIJ_SESSION_NAME", raising=False)
+    monkeypatch.setenv("WT_SESSION", "1")
+    monkeypatch.setattr(ccb, "detect_terminal", lambda: None)
+    monkeypatch.setattr(ccb, "get_shell_type", lambda: "powershell")
+    monkeypatch.setattr(ccb.shutil, "which", lambda name: "zellij.exe" if str(name).startswith("zellij") else None)
+    monkeypatch.setattr(
+        ccb,
+        "load_start_config",
+        lambda _work_dir: SimpleNamespace(data={}, path=None),
+    )
+
+    def fail_try_acquire(self):
+        raise AssertionError("ProviderLock.try_acquire should not run before zellij bootstrap")
+
+    monkeypatch.setattr(ccb.ProviderLock, "try_acquire", fail_try_acquire)
+    monkeypatch.setattr(ccb.AILauncher, "bootstrap_into_zellij", lambda self: 23)
+
+    args = SimpleNamespace(providers=["codex"], resume=False, auto=False)
+    assert ccb.cmd_start(args) == 23
+
+
+def test_bootstrap_into_zellij_reuses_existing_project_session(monkeypatch, tmp_path: Path) -> None:
+    ccb = _load_ccb_module()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".ccb").mkdir(parents=True, exist_ok=True)
+
+    launcher = ccb.AILauncher(providers=["codex"])
+
+    attached: dict[str, object] = {}
+
+    class _FakeZellijBackend:
+        def session_exists(self, session_name: str) -> bool:
+            attached["session_exists"] = session_name
+            return True
+
+        def attach_session(self, session_name: str, *, cwd: str | None = None) -> int:
+            attached["attach_session"] = session_name
+            attached["cwd"] = cwd
+            return 0
+
+    monkeypatch.setattr(ccb, "ZellijBackend", _FakeZellijBackend)
+    rc = launcher.bootstrap_into_zellij()
+
+    assert rc == 0
+    assert attached["session_exists"] == launcher._zellij_session_name()
+    assert attached["attach_session"] == launcher._zellij_session_name()
+    assert attached["cwd"] == str(tmp_path.resolve())

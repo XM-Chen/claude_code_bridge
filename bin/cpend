@@ -87,7 +87,7 @@ def _load_registry_log_path(current_pid: str | None) -> tuple[Path | None, dict 
                 _debug(f"Using registry by CODEX_SESSION_ID: {path}")
                 return path, record
 
-    pane_id = (os.environ.get("WEZTERM_PANE") or "").strip()
+    pane_id = (os.environ.get("WEZTERM_PANE") or os.environ.get("ZELLIJ_PANE_ID") or "").strip()
     if pane_id:
         record = load_registry_by_claude_pane(pane_id)
         if record and current_pid:

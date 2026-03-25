@@ -5,6 +5,9 @@ import terminal
 
 def _clear_terminal_env(monkeypatch) -> None:
     monkeypatch.delenv("WEZTERM_PANE", raising=False)
+    monkeypatch.delenv("ZELLIJ", raising=False)
+    monkeypatch.delenv("ZELLIJ_PANE_ID", raising=False)
+    monkeypatch.delenv("ZELLIJ_SESSION_NAME", raising=False)
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TMUX_PANE", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -40,6 +43,23 @@ def test_detect_terminal_selects_wezterm_when_inside_wezterm(monkeypatch) -> Non
     _clear_terminal_env(monkeypatch)
     monkeypatch.setenv("WEZTERM_PANE", "123")
     assert terminal.detect_terminal() == "wezterm"
+
+
+def test_detect_terminal_selects_zellij_when_inside_zellij(monkeypatch) -> None:
+    _clear_terminal_env(monkeypatch)
+    monkeypatch.setenv("ZELLIJ", "0")
+    monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "work")
+    assert terminal.detect_terminal() == "zellij"
+
+
+def test_detect_terminal_prefers_zellij_over_wezterm_when_both_are_present(monkeypatch) -> None:
+    _clear_terminal_env(monkeypatch)
+    monkeypatch.setenv("WEZTERM_PANE", "123")
+    monkeypatch.setenv("ZELLIJ", "0")
+    monkeypatch.setenv("ZELLIJ_PANE_ID", "3")
+    monkeypatch.setenv("ZELLIJ_SESSION_NAME", "work")
+    assert terminal.detect_terminal() == "zellij"
 
 
 def test_detect_terminal_does_not_force_wezterm_when_not_inside_wezterm(monkeypatch) -> None:

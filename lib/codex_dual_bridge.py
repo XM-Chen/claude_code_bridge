@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from terminal import TmuxBackend, WeztermBackend
+from terminal import TmuxBackend, WeztermBackend, ZellijBackend
 
 
 def _env_float(name: str, default: float) -> float:
@@ -34,7 +34,12 @@ class TerminalCodexSession:
     def __init__(self, terminal_type: str, pane_id: str):
         self.terminal_type = terminal_type
         self.pane_id = pane_id
-        self.backend = WeztermBackend() if terminal_type == "wezterm" else TmuxBackend()
+        if terminal_type == "wezterm":
+            self.backend = WeztermBackend()
+        elif terminal_type == "zellij":
+            self.backend = ZellijBackend()
+        else:
+            self.backend = TmuxBackend()
 
     def send(self, text: str) -> None:
         command = text.replace("\r", " ").replace("\n", " ").strip()

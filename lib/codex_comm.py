@@ -752,7 +752,7 @@ class CodexCommunicator:
         # Lazy initialization: defer log reader and health check
         self._log_reader: Optional[CodexLogReader] = None
         self._log_reader_primed = False
-        if self.terminal == "wezterm" and self.backend and self.pane_title_marker:
+        if self.terminal in {"wezterm", "zellij"} and self.backend and self.pane_title_marker:
             resolver = getattr(self.backend, "find_pane_by_title_marker", None)
             if callable(resolver):
                 resolved = resolver(self.pane_title_marker)
@@ -800,6 +800,8 @@ class CodexCommunicator:
             # Get pane_id based on terminal type
             if terminal == "wezterm":
                 pane_id = os.environ.get("CODEX_WEZTERM_PANE", "")
+            elif terminal == "zellij":
+                pane_id = os.environ.get("CODEX_TMUX_SESSION", "")
             else:
                 pane_id = ""
             result = {
@@ -872,13 +874,13 @@ class CodexCommunicator:
             if not self.runtime_dir.exists():
                 return False, "Runtime directory does not exist"
 
-            # WezTerm mode: no tmux wrapper, so codex.pid usually not generated;
+            # WezTerm/Zellij mode: no tmux wrapper, so codex.pid usually not generated;
             # use pane liveness as health check (consistent with Gemini logic).
-            if self.terminal == "wezterm":
+            if self.terminal in {"wezterm", "zellij"}:
                 if not self.pane_id:
                     return False, f"{self.terminal} pane_id not found"
                 pane_alive = self._pane_alive(force=False)
-                if self.terminal == "wezterm" and self.backend and self.pane_title_marker:
+                if self.terminal in {"wezterm", "zellij"} and self.backend and self.pane_title_marker:
                     resolver = getattr(self.backend, "find_pane_by_title_marker", None)
                     if callable(resolver) and (not pane_alive):
                         resolved = resolver(self.pane_title_marker)
@@ -974,8 +976,8 @@ class CodexCommunicator:
 
         state = self.log_reader.capture_state()
 
-        # tmux mode drives bridge via FIFO; WezTerm mode injects text directly to pane
-        if self.terminal == "wezterm":
+        # tmux mode drives bridge via FIFO; WezTerm/Zellij inject text directly to pane
+        if self.terminal in {"wezterm", "zellij"}:
             self._send_via_terminal(content)
         else:
             with open(self.input_fifo, "w", encoding="utf-8") as fifo:

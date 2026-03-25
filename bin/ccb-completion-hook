@@ -40,6 +40,7 @@ from completion_hook import (
     normalize_completion_status,
 )
 from session_utils import find_project_session_file
+from terminal import get_backend_for_session
 
 setup_windows_encoding()
 
@@ -108,7 +109,15 @@ def _work_dirs_compatible(session_work_dir: str, request_work_dir: str) -> bool:
 
 
 def send_via_terminal(pane_id: str, message: str, terminal: str, session_data: dict) -> bool:
-    """Send message via terminal backend (tmux or wezterm)."""
+    """Send message via terminal backend (tmux/wezterm/zellij)."""
+    if terminal == "zellij":
+        try:
+            backend = get_backend_for_session(session_data)
+            if backend:
+                backend.send_text(pane_id, message)
+                return True
+        except Exception:
+            return False
     if terminal == "wezterm":
         return send_via_wezterm(pane_id, message, session_data)
     else:

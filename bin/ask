@@ -149,7 +149,12 @@ def _load_json_dict(path: Path) -> dict:
 
 
 def _infer_caller_from_pane() -> str:
-    pane_id = (os.environ.get("TMUX_PANE") or os.environ.get("WEZTERM_PANE") or "").strip()
+    pane_id = (
+        os.environ.get("TMUX_PANE")
+        or os.environ.get("WEZTERM_PANE")
+        or os.environ.get("ZELLIJ_PANE_ID")
+        or ""
+    ).strip()
     if not pane_id:
         return ""
 
