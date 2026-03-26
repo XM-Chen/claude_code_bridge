@@ -120,6 +120,30 @@ def test_zellij_activate_attaches_existing_session_when_outside_zellij(monkeypat
     assert attached["args"] == ["zellij", "attach", "work"]
 
 
+def test_zellij_start_session_uses_new_session_with_layout(monkeypatch) -> None:
+    backend = terminal.ZellijBackend()
+    terminal.ZellijBackend._zellij_bin = "zellij"
+    started: dict[str, object] = {}
+
+    def fake_subprocess_run(args, cwd=None):
+        started["args"] = list(args)
+        started["cwd"] = cwd
+        return subprocess.CompletedProcess(args=args, returncode=0)
+
+    monkeypatch.setattr(terminal.subprocess, "run", fake_subprocess_run)
+    rc = backend.start_session("work", layout_path="C:/tmp/bootstrap.kdl", cwd="C:/repo")
+
+    assert rc == 0
+    assert started["args"] == [
+        "zellij",
+        "--session",
+        "work",
+        "--new-session-with-layout",
+        "C:/tmp/bootstrap.kdl",
+    ]
+    assert started["cwd"] == "C:/repo"
+
+
 def test_zellij_create_pane_falls_back_to_list_diff(monkeypatch) -> None:
     backend = terminal.ZellijBackend()
     terminal.ZellijBackend._zellij_bin = "zellij"

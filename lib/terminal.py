@@ -1469,7 +1469,10 @@ class ZellijBackend(TerminalBackend):
         args = [self._bin(), "--session", session]
         layout = str(layout_path or "").strip()
         if layout:
-            args.extend(["--layout", layout])
+            # `--layout` combined with `--session` targets an existing session on
+            # Zellij 0.44.x. Use `--new-session-with-layout` so bootstrap can
+            # create a named session on first launch.
+            args.extend(["--new-session-with-layout", layout])
         return self._interactive_run(args, cwd=cwd)
 
     def kill_session(self, session_name: str) -> bool:
